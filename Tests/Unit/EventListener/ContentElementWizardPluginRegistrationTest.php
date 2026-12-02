@@ -16,6 +16,7 @@ use Error;
 use Exception as BaseException;
 use InvalidArgumentException as BaseInvalidArgumentException;
 use PHPUnit\Event\NoPreviousThrowableException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\Exception as FrameworkException;
 use PHPUnit\Framework\ExpectationFailedException;
@@ -32,8 +33,16 @@ use Psr\Container\ContainerExceptionInterface;
 use ReflectionException;
 use ReflectionProperty;
 use TYPO3\CMS\Backend\Controller\Event\ModifyNewContentElementWizardItemsEvent;
+use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
+use TYPO3\CMS\Core\Cache\CacheManager;
+use TYPO3\CMS\Core\Cache\Exception\NoSuchCacheException;
+use TYPO3\CMS\Core\Cache\Frontend\VariableFrontend;
 use TYPO3\CMS\Core\Http\ServerRequest;
 use TYPO3\CMS\Core\Imaging\IconRegistry;
+use TYPO3\CMS\Core\TypoScript\AST\Node\ChildNode;
+use TYPO3\CMS\Core\TypoScript\AST\Node\RootNode;
+use TYPO3\CMS\Core\TypoScript\PageTsConfig;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\TestingFramework\Core\Unit\UnitTestCase;
 
 use function array_filter;
@@ -50,9 +59,12 @@ class ContentElementWizardPluginRegistrationTest extends UnitTestCase
     private IconRegistry|null $iconRegistry            = null;
 
     /**
+     * @throws BaseInvalidArgumentException
      * @throws Exception
+     * @throws FrameworkException
      * @throws InvalidArgumentException
      * @throws NoPreviousThrowableException
+     * @throws NoSuchCacheException
      * @throws ReflectionException
      */
     protected function setUp(): void
@@ -71,7 +83,27 @@ class ContentElementWizardPluginRegistrationTest extends UnitTestCase
          */
         $this->seedLanguageStack();
 
-        $this->iconRegistry = null;
+        $this->iconRegistry                      = null;
+        $GLOBALS['TCA']['tt_content']['columns'] = [];
+        $this->seedPageTsConfig([]);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, bool}>
+     */
+    public static function contentTypeRestrictions(): array
+    {
+        return [
+            'allowed content type'                    => [['keepItems' => ' text, list, ' . self::LIST_TYPE], true],
+            'empty keepItems matches the core wizard' => [['keepItems' => ''], true],
+            'footer only'                             => [['keepItems' => 'psbits_footerblock'], false],
+            'removed content type'                    => [['removeItems' => ' list, ' . self::LIST_TYPE], false],
+            'removeItems takes precedence'            => [
+                ['keepItems' => 'list,' . self::LIST_TYPE, 'removeItems' => 'list,' . self::LIST_TYPE],
+                false,
+            ],
+            'unrelated removed content type'          => [['removeItems' => 'text'], true],
+        ];
     }
 
     /**
@@ -100,6 +132,37 @@ class ContentElementWizardPluginRegistrationTest extends UnitTestCase
         self::assertArrayHasKey('psbits', $items);
         self::assertArrayHasKey('psbits_' . self::LIST_TYPE, $items);
         self::assertSame($this->getExpectedDefaultValues(), $items['psbits_' . self::LIST_TYPE]['defaultValues']);
+    }
+
+    /**
+     * @throws BaseException
+     * @throws BaseInvalidArgumentException
+     * @throws ContainerExceptionInterface
+     * @throws DBALException
+     * @throws Error
+     * @throws Exception
+     * @throws ExpectationFailedException
+     * @throws IncompatibleReturnValueException
+     * @throws InvalidArgumentException
+     * @throws NoPreviousThrowableException
+     */
+    #[Test]
+    public function doesNotReintroducePluginsDeniedByBackendUserPermissions(): void
+    {
+        $backendUser = $this->createMock(BackendUserAuthentication::class);
+        $backendUser->method('checkAuthMode')->willReturn(false);
+        $GLOBALS['BE_USER']                                         = $backendUser;
+        $GLOBALS['TCA']['tt_content']['columns']['CType']['config'] = [
+            'authMode' => 'explicitAllow',
+            'type'     => 'select',
+        ];
+        $event = $this->createEvent($this->getTcaDerivedItems());
+
+        $this->createSubject(new PluginConfiguration(name: 'Poem'))($event);
+
+        self::assertFalse($event->hasWizardItem('psbits_' . self::LIST_TYPE));
+        self::assertFalse($event->hasWizardItem('psbits'));
+        self::assertFalse($event->hasWizardItem('plugins_' . self::LIST_TYPE));
     }
 
     /**
@@ -193,6 +256,34 @@ class ContentElementWizardPluginRegistrationTest extends UnitTestCase
     }
 
     /**
+     * @param array<string, string> $configuration
+     * @throws BaseException
+     * @throws BaseInvalidArgumentException
+     * @throws ContainerExceptionInterface
+     * @throws DBALException
+     * @throws Error
+     * @throws Exception
+     * @throws ExpectationFailedException
+     * @throws FrameworkException
+     * @throws InvalidArgumentException
+     * @throws NoPreviousThrowableException
+     * @throws NoSuchCacheException
+     */
+    #[DataProvider('contentTypeRestrictions')]
+    #[Test]
+    public function respectsContentTypeRestrictions(array $configuration, bool $expected): void
+    {
+        $this->seedPageTsConfig($configuration);
+        $event = $this->createEvent($this->getTcaDerivedItems());
+
+        $this->createSubject(new PluginConfiguration(name: 'Poem'))($event);
+
+        self::assertSame($expected, $event->hasWizardItem('psbits_' . self::LIST_TYPE));
+        self::assertSame($expected, $event->hasWizardItem('psbits'));
+        self::assertFalse($event->hasWizardItem('plugins_' . self::LIST_TYPE));
+    }
+
+    /**
      * @throws BaseException
      * @throws BaseInvalidArgumentException
      * @throws ContainerExceptionInterface
@@ -236,7 +327,7 @@ class ContentElementWizardPluginRegistrationTest extends UnitTestCase
     {
         return new ModifyNewContentElementWizardItemsEvent(
             $wizardItems,
-            [],
+            ['uid' => 42],
             null,
             0,
             0,
@@ -328,5 +419,44 @@ class ContentElementWizardPluginRegistrationTest extends UnitTestCase
                 'defaultValues'  => $this->getExpectedDefaultValues(),
             ],
         ];
+    }
+
+    /**
+     * @param array<string, string> $configuration
+     * @throws BaseInvalidArgumentException
+     * @throws Exception
+     * @throws FrameworkException
+     * @throws IncompatibleReturnValueException
+     * @throws InvalidArgumentException
+     * @throws NoPreviousThrowableException
+     * @throws NoSuchCacheException
+     */
+    private function seedPageTsConfig(array $configuration): void
+    {
+        $root    = new RootNode();
+        $table   = new ChildNode('tt_content');
+        $field   = new ChildNode('CType');
+        $tceForm = new ChildNode('TCEFORM');
+
+        foreach ($configuration as $key => $value) {
+            $node = new ChildNode($key);
+            $node->setValue($value);
+            $field->addChild($node);
+        }
+
+        $table->addChild($field);
+        $tceForm->addChild($table);
+        $root->addChild($tceForm);
+        $pageTsConfig  = new PageTsConfig($root, []);
+        $languageCache = GeneralUtility::makeInstance(CacheManager::class)->getCache('runtime');
+        $cache         = $this->createMock(VariableFrontend::class);
+        $cache->method('get')->willReturnCallback(static fn(string $key): mixed => match ($key) {
+            'pageTsConfig-pid-to-hash-42'      => 'test',
+            'pageTsConfig-hash-to-object-test' => $pageTsConfig,
+            default                            => $languageCache->get($key),
+        });
+        $cacheManager = $this->createMock(CacheManager::class);
+        $cacheManager->method('getCache')->with('runtime')->willReturn($cache);
+        GeneralUtility::setSingletonInstance(CacheManager::class, $cacheManager);
     }
 }

@@ -27,6 +27,7 @@ use Psr\Container\ContainerExceptionInterface;
 use ReflectionException;
 use RuntimeException;
 use TYPO3\CMS\Backend\Controller\Event\ModifyNewContentElementWizardItemsEvent;
+use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Attribute\AsEventListener;
 use TYPO3\CMS\Core\Configuration\Exception\ExtensionConfigurationExtensionNotConfiguredException;
 use TYPO3\CMS\Core\Configuration\Exception\ExtensionConfigurationPathDoesNotExistException;
@@ -35,6 +36,7 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Extbase\Configuration\Exception\NoServerRequestGivenException;
 
 use function array_keys;
+use function in_array;
 use function lcfirst;
 use function mb_strtolower;
 use function str_replace;
@@ -249,7 +251,9 @@ final readonly class ContentElementWizardPluginRegistration
 
         $this->removeTcaDerivedWizardItem($event, $defaultValues);
 
-        if (false === $configuration->isAddToElementWizard()) {
+        if (false === $configuration->isAddToElementWizard()
+            || false === $this->isPluginAllowed($defaultValues, $event)
+        ) {
             return;
         }
 
@@ -265,6 +269,41 @@ final readonly class ContentElementWizardPluginRegistration
             ],
             ['after' => $this->getAnchorForGroup($event, $group, $extensionInformation)]
         );
+    }
+
+    /**
+     * Applies the core wizard's restrictions before reintroducing a plugin after the core has filtered its items.
+     *
+     * @param array<string, string> $defaultValues
+     */
+    private function isPluginAllowed(array $defaultValues, ModifyNewContentElementWizardItemsEvent $event): bool
+    {
+        $tsConfig = BackendUtility::getPagesTSconfig($event->getPageInfo()['uid'])['TCEFORM.']['tt_content.'] ?? [];
+
+        foreach ($defaultValues as $fieldName => $value) {
+            $config = $GLOBALS['TCA']['tt_content']['columns'][$fieldName]['config'] ?? [];
+
+            if ('select' === ($config['type'] ?? '') && ($config['authMode'] ?? false)
+                && false === $GLOBALS['BE_USER']->checkAuthMode('tt_content', $fieldName, $value)
+            ) {
+                return false;
+            }
+
+            if ('CType' !== $fieldName) {
+                continue;
+            }
+
+            $keepItems   = GeneralUtility::trimExplode(',', $tsConfig[$fieldName . '.']['keepItems'] ?? '', true);
+            $removeItems = GeneralUtility::trimExplode(',', $tsConfig[$fieldName . '.']['removeItems'] ?? '', true);
+
+            if ([] !== $keepItems && false === in_array($value, $keepItems, true)
+                || in_array($value, $removeItems, true)
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
